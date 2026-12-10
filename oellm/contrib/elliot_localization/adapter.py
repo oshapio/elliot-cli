@@ -41,8 +41,9 @@ def recipe_config(
     """The adapter config for *recipe*, as the evaluator's JSON configs hold it.
 
     ``ELLIOT_LOC_MAX_NUM_SEQS`` in *env* replaces the recipe's ``max_num_seqs``
-    (sequences one vLLM engine decodes at once); the config, override included,
-    is recorded with the results."""
+    (sequences one vLLM engine decodes at once), and ``ELLIOT_LOC_ENGINES_PER_GPU``
+    = k divides its ``gpu_memory_utilization`` by k; the config, overrides
+    included, is recorded with the results."""
     if recipe not in RECIPES:
         raise ValueError(f"Unknown recipe {recipe!r}. Known recipes: {sorted(RECIPES)}")
     config = {
@@ -50,6 +51,14 @@ def recipe_config(
         "name": f"{recipe}:{Path(model_path).name}",
         "model_path": model_path,
     }
+    from oellm.contrib.elliot_localization.runner import engines_per_gpu
+
+    # Engines sharing a GPU split the recipe's memory share between them.
+    sharing = engines_per_gpu(env or {})
+    if sharing > 1:
+        config["gpu_memory_utilization"] = round(
+            config["gpu_memory_utilization"] / sharing, 4
+        )
     value = (env or {}).get("ELLIOT_LOC_MAX_NUM_SEQS", "").strip()
     if value:
         if not value.isdigit() or int(value) < 1:

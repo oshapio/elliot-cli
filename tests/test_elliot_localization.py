@@ -290,6 +290,45 @@ class TestRecipes:
             "model_path": "/models/Qwen3.5-2B",
         }
 
+    def test_several_engines_share_each_gpu(self):
+        from oellm.contrib.elliot_localization.adapter import recipe_config
+        from oellm.contrib.elliot_localization.runner import shard_plan
+
+        env = {"CUDA_VISIBLE_DEVICES": "0,1", "ELLIOT_LOC_ENGINES_PER_GPU": "3"}
+        config = recipe_config("qwen35", "/m/Qwen3.5-2B", env)
+        assert config["gpu_memory_utilization"] == round(0.85 / 3, 4)
+        assert shard_plan(env, config) == [["0"], ["1"], ["0"], ["1"], ["0"], ["1"]]
+        assert shard_plan({"CUDA_VISIBLE_DEVICES": "0,1"}, config) == [["0"], ["1"]]
+        # Small benchmarks keep one engine per GPU: 500+ queries per engine
+        assert shard_plan(env, config, 999) == [["0"], ["1"]]
+        assert shard_plan(env, config, 2000) == [["0"], ["1"], ["0"], ["1"]]
+        assert len(shard_plan(env, config, 100_000)) == 6
+
+    def test_engines_on_one_gpu_start_one_after_another(self, tmp_path):
+        from oellm.contrib.elliot_localization import runner
+
+        class Proc:
+            def __init__(self):
+                self.done = False
+
+            def poll(self):
+                return 0 if self.done else None
+
+        output = tmp_path / "shard_0.jsonl"
+        proc = Proc()
+        calls = []
+
+        def sleep(_):
+            calls.append(1)
+            if len(calls) == 3:
+                (tmp_path / "shard_0.jsonl.meta.json").write_text("{}")
+
+        with patch("time.sleep", sleep):
+            runner.wait_until_started(proc, output, 0)
+        assert len(calls) == 3  # returned as soon as the engine was up
+        proc.done = True
+        runner.wait_until_started(proc, tmp_path / "shard_9.jsonl", 0)  # exited
+
     def test_max_num_seqs_can_be_raised_per_job(self):
         from oellm.contrib.elliot_localization.adapter import recipe_config
 

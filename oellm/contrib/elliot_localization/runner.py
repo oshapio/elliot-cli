@@ -73,8 +73,25 @@ def visible_gpus(env: dict[str, str]) -> list[str]:
     return [str(i) for i in range(_positive_int(env, "GPUS_PER_NODE", 1))]
 
 
-def shard_plan(env: dict[str, str], adapter_config: dict) -> list[list[str]]:
-    """One GPU group per shard: each vLLM engine gets ``tensor_parallel_size`` GPUs."""
+def engines_per_gpu(env: dict[str, str]) -> int:
+    """vLLM engines sharing each GPU group (``ELLIOT_LOC_ENGINES_PER_GPU``)."""
+    return _positive_int(env, "ELLIOT_LOC_ENGINES_PER_GPU", 1)
+
+
+# Queries per engine below which a benchmark gets no extra engines per GPU: a
+# second engine on a GPU costs about a minute of startup.
+MIN_QUERIES_PER_ENGINE = 500
+
+
+def shard_plan(
+    env: dict[str, str], adapter_config: dict, num_queries: int | None = None
+) -> list[list[str]]:
+    """One GPU group per shard: each vLLM engine gets ``tensor_parallel_size`` GPUs.
+    With ``ELLIOT_LOC_ENGINES_PER_GPU`` = k, each group runs up to k engines
+    (shards), each with 1/k of the recipe's GPU memory (``recipe_config``); a
+    benchmark of *num_queries* gets fewer when an engine would have fewer than
+    ``MIN_QUERIES_PER_ENGINE``. Shards are listed one per group, then the next
+    one per group, and so on."""
     gpus = visible_gpus(env)
     per_model = int(adapter_config.get("tensor_parallel_size", 1))
     if per_model < 1 or len(gpus) < per_model:
@@ -83,7 +100,13 @@ def shard_plan(env: dict[str, str], adapter_config: dict) -> list[list[str]]:
             f"this job sees {len(gpus)} ({','.join(gpus) or 'none'})"
         )
     shards = len(gpus) // per_model
-    return [gpus[i * per_model : (i + 1) * per_model] for i in range(shards)]
+    groups = [gpus[i * per_model : (i + 1) * per_model] for i in range(shards)]
+    per_group = engines_per_gpu(env)
+    if num_queries is not None:
+        per_group = min(
+            per_group, max(1, num_queries // (MIN_QUERIES_PER_ENGINE * len(groups)))
+        )
+    return [group for _ in range(per_group) for group in groups]
 
 
 def run_inference(
@@ -114,7 +137,7 @@ def run_inference(
     config.write_text(json.dumps(adapter_config, indent=2) + "\n", encoding="utf-8")
     expected = records[: settings["limit"]] if settings["limit"] else records
 
-    groups = shard_plan(env or {}, adapter_config)
+    groups = shard_plan(env or {}, adapter_config, len(records))
 
     def shard_args(index: int, output: Path) -> dict:
         return {
@@ -144,12 +167,22 @@ def run_inference(
     )
     outputs, workers = [], []
     for index, gpu_ids in enumerate(groups):
+        # Engines sharing a GPU start one after another: vLLM sizes its cache
+        # from the memory free while it starts, and a neighbour starting at the
+        # same time looks like its own use (no memory left for the cache).
+        for _, earlier_output, earlier_ids, earlier in workers:
+            if earlier_ids == gpu_ids:
+                wait_until_started(earlier, earlier_output)
         output = workdir / f"shard_{index}.jsonl"
         args_path = workdir / f"shard_{index}.args.json"
         args_path.write_text(json.dumps(shard_args(index, output), indent=2) + "\n")
         log = workdir / f"shard_{index}.log"
-        workers.append((index, log, start_worker(args_path, gpu_ids, log, env or {})))
+        proc = start_worker(args_path, gpu_ids, log, env or {})
+        workers.append((index, output, gpu_ids, proc))
         outputs.append(output)
+    workers = [
+        (index, workdir / f"shard_{index}.log", proc) for index, _, _, proc in workers
+    ]
     failed = [(index, log) for index, log, proc in workers if proc.wait() != 0]
     if failed:
         details = "\n".join(f"shard {i}: see {log}\n{_tail(log)}" for i, log in failed)
@@ -157,6 +190,16 @@ def run_inference(
     rows = merge(expected, outputs)
     _write_jsonl(workdir / "predictions.jsonl", rows)
     return rows
+
+
+def wait_until_started(proc, output: Path, poll_seconds: float = 2.0) -> None:
+    """Return once the shard's engine is up (``run.py`` writes the output's
+    ``.meta.json`` after loading the adapter) or the shard has exited."""
+    import time
+
+    meta = output.with_name(output.name + ".meta.json")
+    while not meta.exists() and proc.poll() is None:
+        time.sleep(poll_seconds)
 
 
 def start_worker(args_path: Path, gpu_ids: list[str], log: Path, env: dict[str, str]):
